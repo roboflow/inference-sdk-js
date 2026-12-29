@@ -21,6 +21,7 @@ export default defineConfig({
     },
     plugins: [dts({
         include: ["src/**/*.ts"],
+        exclude: ["src/**/*.test.ts"],
         outDir: "dist"
     })]
 });

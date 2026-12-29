@@ -347,6 +347,7 @@ export class RFWebRTCConnection {
   private remoteStreamPromise: Promise<MediaStream>;
   private pipelineId: string | null;
   private apiKey: string | null;
+  private serverUrl?: string;
   /**
    * The data channel used for receiving inference results.
    * Exposed for advanced use cases.
@@ -370,6 +371,7 @@ export class RFWebRTCConnection {
     apiKey: string | null,
     dataChannel: RTCDataChannel,
     options?: {
+      serverUrl?: string;
       localStream?: MediaStream;
       uploadChannel?: RTCDataChannel;
       onData?: (data: any) => void;
@@ -383,6 +385,7 @@ export class RFWebRTCConnection {
     this.remoteStreamPromise = remoteStreamPromise;
     this.pipelineId = pipelineId;
     this.apiKey = apiKey;
+    this.serverUrl = options?.serverUrl;
     this.dataChannel = dataChannel;
     this.reassembler = new ChunkReassembler();
     this.ackPacingEnabled = options?.ackPacingEnabled === true;
@@ -519,7 +522,7 @@ export class RFWebRTCConnection {
     // Terminate pipeline
     if (this.pipelineId && this.apiKey) {
       try {
-        const client = InferenceHTTPClient.init({ apiKey: this.apiKey });
+        const client = InferenceHTTPClient.init({ apiKey: this.apiKey, serverUrl: this.serverUrl });
         await client.terminatePipeline({ pipelineId: this.pipelineId });
       } catch (err) {
         console.warn("[RFWebRTC] Failed to terminate pipeline:", err);
@@ -771,6 +774,7 @@ async function baseUseStream({
     apiKey,
     dataChannel,
     {
+      serverUrl: connector._serverUrl,
       localStream,
       uploadChannel,
       onData,
@@ -792,20 +796,19 @@ async function baseUseStream({
 /**
  * Main function to establish WebRTC streaming connection
  *
- * Creates a WebRTC connection to Roboflow for real-time inference on video streams.
+ * Creates a WebRTC connection to your Inference Server for real-time inference on video streams.
  *
+ * Hosted Serverless Video Streaming is deprecated. Use CloudStreamingClient for managed cameras.
  * @param params - Connection parameters
  * @returns Promise resolving to RFWebRTCConnection
  *
  * @example
  * ```typescript
- * import { useStream } from 'inferencejs/webrtc';
- * import { connectors } from 'inferencejs/api';
- * import { useCamera } from 'inferencejs/streams';
+ * import { connectors, streams, webrtc } from '@roboflow/inference-sdk';
  *
- * const connector = connectors.withApiKey("your-api-key");
- * const stream = await useCamera({ video: { facingMode: { ideal: "environment" } } });
- * const conn = await useStream({
+ * const connector = connectors.withProxyUrl("/api/init-webrtc");
+ * const stream = await streams.useCamera({ video: { facingMode: { ideal: "environment" } } });
+ * const conn = await webrtc.useStream({
  *   source: stream,
  *   connector,
  *   wrtcParams: {
@@ -870,10 +873,11 @@ export interface UseVideoFileParams {
 /**
  * Upload a video file for batch inference processing
  *
- * Creates a WebRTC connection to Roboflow for uploading a video file
+ * Creates a WebRTC connection to your Inference Server for uploading a video file
  * and receiving inference results. The file is uploaded via datachannel
  * with intelligent backpressure handling.
  *
+ * Hosted Serverless Video Streaming is deprecated. Use CloudStreamingClient for managed cameras.
  * @param params - Connection parameters
  * @returns Promise resolving to RFWebRTCConnection
  *
@@ -881,7 +885,7 @@ export interface UseVideoFileParams {
  * ```typescript
  * import { connectors, webrtc } from '@roboflow/inference-sdk';
  *
- * const connector = connectors.withApiKey("your-api-key");
+ * const connector = connectors.withProxyUrl("/api/init-webrtc");
  * const connection = await webrtc.useVideoFile({
  *   file: videoFile,
  *   connector,
@@ -951,6 +955,7 @@ export interface UseRtspStreamParams {
  * and sends processed video back to the client. This is a receive-only mode -
  * no video is sent from the browser to the server.
  *
+ * Hosted Serverless Video Streaming is deprecated. Use CloudStreamingClient for managed cameras.
  * @param params - Connection parameters
  * @returns Promise resolving to RFWebRTCConnection
  *
@@ -958,7 +963,7 @@ export interface UseRtspStreamParams {
  * ```typescript
  * import { connectors, webrtc } from '@roboflow/inference-sdk';
  *
- * const connector = connectors.withApiKey("your-api-key");
+ * const connector = connectors.withProxyUrl("/api/init-webrtc");
  * const connection = await webrtc.useRtspStream({
  *   rtspUrl: "rtsp://camera.local/stream",
  *   connector,

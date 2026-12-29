@@ -1,7 +1,7 @@
 /**
  * Roboflow Inference Client
  *
- * Lightweight client library for Roboflow's hosted inference API.
+ * Manage Cloud Streaming jobs and use WebRTC with your own Inference Server.
  * Provides WebRTC streaming, HTTP client, and camera utilities.
  */
 
@@ -16,3 +16,5 @@ import * as webrtc from './webrtc';
 import * as streams from './streams';
 
 export { webrtc, streams };
+export * from './cloud-streaming';
+export * from './cloud-results';
