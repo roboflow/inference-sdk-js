@@ -144,7 +144,7 @@ describe("live results", () => {
     expect(subscribe).toHaveBeenLastCalledWith({ jobId: "next", signal });
   });
 
-  it("sends only the scoped grant to a secure feed and propagates callback errors", async () => {
+  it.each(["sync", "async"])("sends only the scoped grant and propagates %s callback errors", async mode => {
     vi.spyOn(client, "subscribeCloudVideoJobResults").mockResolvedValue(grant);
     const close = vi.fn();
     const opened: string[] = [];
@@ -158,7 +158,11 @@ describe("live results", () => {
     }
     vi.stubGlobal("WebSocket", FakeFeed);
     const signal = new AbortController().signal;
-    const onMessage = vi.fn(() => { throw new Error("missed results"); });
+    const onMessage = vi.fn(() => {
+      const error = new Error("missed results");
+      if (mode === "async") return Promise.reject(error);
+      throw error;
+    });
     await expect(followCloudResults(client, { jobId, signal, onMessage })).rejects.toThrow("missed results");
     expect(onMessage).toHaveBeenCalledWith({ type: "gap", fromSeq: 2, toSeq: 4 });
     expect(opened).toEqual([grant.eventsUrl + "&access_token=scoped-token"]);

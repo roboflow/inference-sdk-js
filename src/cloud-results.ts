@@ -10,7 +10,8 @@ export interface CloudResultOptions {
   jobId: string;
   /** Abort to close the viewer without stopping the processing job. */
   signal: AbortSignal;
-  onMessage: (message: CloudResultMessage) => void;
+  /** Handlers may overlap. A thrown error or rejected promise ends the feed. */
+  onMessage: (message: CloudResultMessage) => void | Promise<void>;
   /** Use a custom transport to send the short-lived feed token as a Bearer header. */
   connect?: (eventsUrl: string, accessToken: string) => WebSocket;
 }
@@ -36,24 +37,51 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 
 function readFeed(socket: WebSocket, signal: AbortSignal, receive: CloudResultOptions["onMessage"]) {
   return new Promise<void>((resolve, reject) => {
-    function finish() {
-      signal.removeEventListener("abort", finish);
-      socket.onmessage = socket.onclose = socket.onerror = null;
-      socket.close();
+    let closed = false;
+    let pending = 0;
+    function complete() {
+      signal.removeEventListener("abort", abort);
       resolve();
+    }
+
+    function abort() {
+      finish();
+      complete();
+    }
+
+    function finish() {
+      if (closed) return;
+      closed = true;
+      socket.onmessage = socket.onclose = null;
+      // Node ws emits an error asynchronously when close interrupts a handshake.
+      socket.onerror = () => {};
+      socket.close();
+      if (!pending) complete();
+    }
+
+    function fail(error: unknown) {
+      signal.removeEventListener("abort", abort);
+      reject(error);
+      finish();
     }
 
     socket.onmessage = event => {
       try {
-        receive(JSON.parse(event.data));
+        const result = receive(JSON.parse(event.data));
+        if (result) {
+          pending++;
+          Promise.resolve(result).then(() => {
+            pending--;
+            if (closed && !pending) complete();
+          }, fail);
+        }
       } catch (error) {
-        reject(error);
-        finish();
+        fail(error);
       }
     };
     socket.onclose = finish;
     socket.onerror = finish;
-    signal.addEventListener("abort", finish, { once: true });
+    signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) finish();
   });
 }
@@ -103,7 +131,7 @@ export async function followCloudResults(
         after = message.seq;
         delay = 1000;
       }
-      onMessage(message);
+      return onMessage(message);
     });
     if (signal.aborted) return;
     await wait(delay, signal);
