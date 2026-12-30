@@ -1,6 +1,6 @@
 {
   "name": "@roboflow/inference-sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Browser video inference with Roboflow Cloud Streaming, server proxy helpers and self-hosted WebRTC",
   "keywords": [
     "roboflow",
