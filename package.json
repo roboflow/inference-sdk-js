@@ -1,7 +1,7 @@
 {
   "name": "@roboflow/inference-sdk",
   "version": "0.4.0",
-  "description": "Lightweight client for Roboflow's hosted inference API with WebRTC streaming support",
+  "description": "Browser video inference with Roboflow Cloud Streaming, server proxy helpers and self-hosted WebRTC",
   "keywords": [
     "roboflow",
     "computer-vision",
@@ -18,13 +18,14 @@
   "sideEffects": false,
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.es.js",
-      "require": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "require": "./dist/index.js"
     }
   },
   "scripts": {
     "dev": "vite",
+    "prepare": "npm run build",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
@@ -42,6 +43,7 @@
     "typescript": "^5.3.3",
     "vite": "^5.3.3",
     "vite-plugin-dts": "^3.7.2",
-    "vitest": "^4.0.14"
+    "vitest": "^4.0.14",
+    "ws": "^8.23.4"
   }
 }

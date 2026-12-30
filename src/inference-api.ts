@@ -93,6 +93,21 @@ const ROBOFLOW_SERVERLESS_URLS = [
   "https://serverless.roboflow.one"
 ];
 
+const HOSTED_WEBRTC_ORIGINS = new Set([
+  ...ROBOFLOW_SERVERLESS_URLS,
+  "https://serverless.roboflow.eu",
+  "https://serverless.roboflow-eu.one",
+]);
+
+function usesHostedWebRTC(serverUrl: string): boolean {
+  try {
+    return HOSTED_WEBRTC_ORIGINS.has(new URL(serverUrl).origin);
+  } catch {
+    // Relative URLs can point at arbitrary proxies. Only warn at a known endpoint.
+    return false;
+  }
+}
+
 export interface WebRTCWorkerConfig {
   imageInputName?: string;
   streamOutputNames?: string[];
@@ -107,17 +122,17 @@ export interface WebRTCWorkerConfig {
    */
   iceServers?: RTCIceServerConfig[];
   /**
-   * Processing timeout in seconds (serverless only)
+   * Processing timeout in seconds (deprecated hosted WebRTC only)
    * @default 600
    */
   processingTimeout?: number;
   /**
-   * Requested compute plan (serverless only)
+   * Requested compute plan (deprecated hosted WebRTC only)
    * @example "webrtc-gpu-small"
    */
   requestedPlan?: string;
   /**
-   * Requested region for processing (serverless only)
+   * Requested region for processing (deprecated hosted WebRTC only)
    * @example "us"
    */
   requestedRegion?: string;
@@ -197,17 +212,17 @@ export interface WebRTCParams {
    */
   iceServers?: RTCIceServerConfig[];
   /**
-   * Processing timeout in seconds (serverless only)
+   * Processing timeout in seconds (deprecated hosted WebRTC only)
    * @default 600
    */
   processingTimeout?: number;
   /**
-   * Requested compute plan (serverless only)
+   * Requested compute plan (deprecated hosted WebRTC only)
    * @example "webrtc-gpu-small"
    */
   requestedPlan?: string;
   /**
-   * Requested region for processing (serverless only)
+   * Requested region for processing (deprecated hosted WebRTC only)
    * @example "us"
    */
   requestedRegion?: string;
@@ -243,6 +258,7 @@ export interface Connector {
 
 export class InferenceHTTPClient {
   private apiKey: string;
+  private warnedAboutHostedWebRTC = false;
   private serverUrl: string;
   private apiBaseUrl: string;
 
@@ -264,7 +280,8 @@ export class InferenceHTTPClient {
   }
 
   /**
-   * Initialize a WebRTC worker pipeline
+   * Initialize a WebRTC worker pipeline on a self-hosted Inference Server.
+   * Hosted Serverless Video Streaming is deprecated. Use CloudStreamingClient for managed cameras.
    *
    * @param params - Pipeline parameters
    * @param params.offer - WebRTC offer { sdp, type }
@@ -314,6 +331,16 @@ export class InferenceHTTPClient {
     }
     if (hasWorkflowSpec && hasWorkspaceIdentifier) {
       throw new Error("Provide either workflowSpec OR (workspaceName + workflowId), not both");
+    }
+
+    if (!this.warnedAboutHostedWebRTC && usesHostedWebRTC(this.serverUrl)) {
+      this.warnedAboutHostedWebRTC = true;
+      console.warn(
+        "[Roboflow] Hosted Serverless Video Streaming via WebRTC is deprecated. " +
+        "Use Cloud Streaming for managed live video: https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming " +
+        "or Cloud Jobs for stored files: https://docs.roboflow.com/deployment/roboflow-cloud/cloud-jobs. " +
+        "Self-hosted WebRTC remains supported."
+      );
     }
 
     const {
@@ -412,16 +439,10 @@ export class InferenceHTTPClient {
    *
    * This automatically fetches TURN server credentials for improved WebRTC
    * connectivity through firewalls and NAT. Only applicable when using
-   * Roboflow serverless infrastructure.
+   * the deprecated hosted WebRTC service.
    *
    * @returns Promise resolving to ICE server configuration, or null if not applicable
    *
-   * @example
-   * ```typescript
-   * const client = InferenceHTTPClient.init({ apiKey: "your-api-key" });
-   * const iceServers = await client.fetchTurnConfig();
-   * // Returns: [{ urls: ["turn:..."], username: "...", credential: "..." }]
-   * ```
    */
   async fetchTurnConfig(): Promise<RTCIceServerConfig[] | null> {
     // Only fetch TURN config for Roboflow serverless URLs
@@ -498,7 +519,7 @@ export const connectors = {
    *
    * @example
    * ```typescript
-   * const connector = connectors.withApiKey("your-api-key");
+   * const connector = connectors.withApiKey("your-api-key", { serverUrl: "http://localhost:9001" });
    * const answer = await connector.connectWrtc(offer, wrtcParams);
    * ```
    */
@@ -518,7 +539,6 @@ export const connectors = {
 
     return {
       connectWrtc: async (offer: WebRTCOffer, wrtcParams: WebRTCParams): Promise<WebRTCWorkerResponse> => {
-        console.debug("wrtcParams", wrtcParams);
         const answer = await client.initializeWebrtcWorker({
           offer,
           workflowSpec: wrtcParams.workflowSpec,
@@ -560,10 +580,7 @@ export const connectors = {
    * Create a connector that uses a backend proxy (recommended for production)
    *
    * Your backend receives the offer and wrtcParams, adds the secret API key,
-   * and forwards to Roboflow. This keeps your API key secure.
-   *
-   * For improved WebRTC connectivity through firewalls, implement a separate
-   * endpoint for TURN server configuration that calls `fetchTurnConfig()`.
+   * and forwards to your Inference Server. This keeps your API key secure.
    *
    * @param proxyUrl - Backend proxy endpoint URL for WebRTC initialization
    * @param options - Additional options
@@ -572,29 +589,18 @@ export const connectors = {
    *
    * @example
    * ```typescript
-   * // Frontend: Create connector with TURN config endpoint
-   * const connector = connectors.withProxyUrl('/api/init-webrtc', {
-   *   turnConfigUrl: '/api/turn-config'
-   * });
+   * const connector = connectors.withProxyUrl('/api/init-webrtc');
    * ```
    *
    * @example
-   * Backend implementation (Express) with TURN server support:
+   * Self-hosted backend implementation (Express):
    * ```typescript
-   * // Endpoint for TURN configuration (called first by SDK)
-   * app.get('/api/turn-config', async (req, res) => {
-   *   const client = InferenceHTTPClient.init({
-   *     apiKey: process.env.ROBOFLOW_API_KEY
-   *   });
-   *   const iceServers = await client.fetchTurnConfig();
-   *   res.json({ iceServers });
-   * });
-   *
    * // Endpoint for WebRTC initialization
    * app.post('/api/init-webrtc', async (req, res) => {
    *   const { offer, wrtcParams } = req.body;
    *   const client = InferenceHTTPClient.init({
-   *     apiKey: process.env.ROBOFLOW_API_KEY
+   *     apiKey: process.env.ROBOFLOW_API_KEY,
+   *     serverUrl: "http://localhost:9001"
    *   });
    *
    *   try {
@@ -610,9 +616,7 @@ export const connectors = {
    *         threadPoolWorkers: wrtcParams.threadPoolWorkers,
    *         workflowsParameters: wrtcParams.workflowsParameters,
    *         iceServers: wrtcParams.iceServers,
-   *         processingTimeout: wrtcParams.processingTimeout,
-   *         requestedPlan: wrtcParams.requestedPlan,
-   *         requestedRegion: wrtcParams.requestedRegion
+   *         rtspUrl: wrtcParams.rtspUrl
    *       }
    *     });
    *     res.json(answer);
@@ -632,10 +636,11 @@ export const connectors = {
    * into a {@link WorkflowError}, matching the behavior of {@link withApiKey}.
    * Non-JSON / unstructured error responses are surfaced as a plain `Error`.
    */
-  withProxyUrl(proxyUrl: string, options: { turnConfigUrl?: string } = {}): Connector {
+  withProxyUrl(proxyUrl: string, options: { turnConfigUrl?: string } = {}): Connector & { readonly proxyUrl: string } {
     const { turnConfigUrl } = options;
 
     return {
+      proxyUrl,
       connectWrtc: async (offer: WebRTCOffer, wrtcParams: WebRTCParams): Promise<WebRTCWorkerResponse> => {
         const response = await fetch(proxyUrl, {
           method: "POST",

@@ -104,7 +104,7 @@ async function connectWebcamToRoboflowWebrtc(options: {
     }
 
     // Create connector with API key
-    const connectorOptions = serverUrl ? { serverUrl } : {};
+    const connectorOptions = { serverUrl: serverUrl || "http://localhost:9001" };
     const connector = connectors.withApiKey(apiKey, connectorOptions);
 
     // Establish WebRTC connection

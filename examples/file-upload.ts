@@ -171,7 +171,7 @@ async function startUpload() {
 
     try {
         const serverUrl = serverUrlInput.value.trim();
-        const connectorOptions = serverUrl ? { serverUrl } : {};
+        const connectorOptions = { serverUrl: serverUrl || "http://localhost:9001" };
         const connector = connectors.withApiKey(apiKey, connectorOptions);
 
         let framesReceived = 0;
@@ -184,7 +184,6 @@ async function startUpload() {
                 imageInputName: "image",
                 streamOutputNames: ["output_image"],
                 dataOutputNames: ["predictions", "count"],
-                requestedPlan: "webrtc-gpu-medium",
                 realtimeProcessing: true  // Required for video stream output
             },
             onData: (data) => {

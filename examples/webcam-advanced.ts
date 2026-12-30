@@ -280,7 +280,7 @@ async function start() {
 
     try {
         const serverUrl = serverUrlInput.value.trim();
-        const connector = connectors.withApiKey(apiKey, serverUrl ? { serverUrl } : {});
+        const connector = connectors.withApiKey(apiKey, { serverUrl: serverUrl || "http://localhost:9001" });
 
         // Get camera stream
         const cameraStream = await streams.useCamera({
