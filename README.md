@@ -1,8 +1,8 @@
 # @roboflow/inference-sdk
 
-Use [Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) to process live cameras in Roboflow Cloud from a JavaScript or TypeScript backend. This package also includes WebRTC tools for self-hosted Inference Servers.
+Run a saved Workflow on a browser webcam or a connected camera using [Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming). The same package provides a browser client and a small server helper for your authenticated proxy.
 
-> Hosted Serverless Video Streaming is deprecated. Existing hosted WebRTC calls warn once per client and continue to run. To migrate, select a Cloud Streaming source, start a job and subscribe to its results. Changing a server URL alone does not migrate a session. For stored files, see [Cloud Jobs](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-jobs).
+Hosted Serverless Video Streaming is deprecated. Existing hosted WebRTC calls warn once per client. Use [self-hosted WebRTC](#self-hosted-webrtc) for your own Inference Server and [Cloud Jobs](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-jobs) for stored files.
 
 ## Installation
 
@@ -12,69 +12,68 @@ npm install @roboflow/inference-sdk
 
 ## Cloud Streaming quickstart
 
-Use Node.js 22.7+ with built-in fetch and WebSocket, a [connected camera](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/connect-a-source), and a published Workflow with an image input named `image`. Keep the workspace API key on your server. Grant the scopes described in the [HTTP quickstart](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/quickstart#http-api).
+See the [Express and browser sample](https://github.com/roboflow/inferenceSampleApp) for both halves. Use a secure browser context (HTTPS or localhost) and a backend with native fetch, such as Node.js 22. Previews consume credits, can trigger Workflow sinks and last at most one hour.
+
+### Server
+
+Keep the workspace key on your server. Authorize the user, Workflow and camera before creating a preview. The following creates a handle for one authorized session. Omit `sourceId` to let the browser publish a webcam, or pass a connected camera ID. Set `videoOutput` to a visualization output from the Workflow for playback.
 
 ```js
-import { CloudStreamingClient, followCloudResults } from "@roboflow/inference-sdk";
+import { CloudStreamingClient } from "@roboflow/inference-sdk";
 
-const client = new CloudStreamingClient({
+const cloud = new CloudStreamingClient({
+  workspace: process.env.ROBOFLOW_WORKSPACE,
   apiKey: process.env.ROBOFLOW_API_KEY,
-  workspace: process.env.ROBOFLOW_WORKSPACE, // URL slug
-  // For EU workspaces set apiBaseUrl to "https://api.roboflow.eu".
 });
 
-const { sources } = await client.listCloudVideoSources();
-for (const source of sources) console.log(source.id, source.name);
+const preview = cloud.createPreview({
+  workflow: process.env.WORKFLOW_SLUG,
+  videoOutput: process.env.IMAGE_OUTPUT,
+});
 ```
 
-Select a source ID from the list. Set `SOURCE_ID`, `WORKFLOW_SLUG` and `REQUEST_ID` in your environment. Use a unique request ID for each start and retain it to retry a lost response with identical inputs. **Previews consume credits and may execute Workflow sinks.** This example follows the job for up to one minute and cancels processing in `finally`.
+For the EU platform set `apiBaseUrl: "https://api.roboflow.eu"` on the client. Use a workspace key eligible for temporary sources. Folder-scoped keys cannot allocate a webcam.
+
+The browser sends JSON POST requests to your proxy with `sessionId` and `action`. On `open` it also sends the Workflow slug and, for an existing camera, `sourceId`. Store the handle by authenticated user and session. Return the JSON from the corresponding method. Allow only these actions.
+
+| Action | Server method | Purpose |
+| --- | --- | --- |
+| open | `preview.open()` | Issue one WHIP grant for a temporary webcam or use an existing camera. |
+| start | `preview.start()` | Start one preview and return its job ID. |
+| results | `preview.results()` | Issue a scoped results grant or report job status. |
+| watch | `preview.watch()` | Issue or renew a WHEP playback grant. |
+| hold | `preview.hold()` | Renew a temporary preview lease and signal that the browser is active. |
+| close | `preview.close()` | Cancel this preview and release its temporary source, including pending allocations. |
+
+Expire abandoned handles and call `close()` on the server even if the browser disappears. Keep grants and session IDs out of logs and caches. See the [proxy implementation](https://github.com/roboflow/inferenceSampleApp/blob/master/preview.js) for routing and cleanup. The sample is loopback-only. Add authentication, per-user authorization and usage limits before exposing a route publicly.
+
+### Browser
+
+Start from a user gesture. Set `workflow` to the slug your server allows. Pass a source ID instead of a MediaStream for a camera already connected to the workspace.
 
 ```js
-const { job } = await client.createCloudVideoJob({
-  sourceId: process.env.SOURCE_ID,
-  idempotencyKey: process.env.REQUEST_ID,
-  body: { workflowUrl: process.env.WORKFLOW_SLUG, purpose: "preview" },
+import { cloudStreaming, connectors } from "@roboflow/inference-sdk";
+
+const controller = new AbortController();
+document.querySelector("#stop").onclick = () => controller.abort();
+const session = await cloudStreaming.useStream({
+  connector: connectors.withProxyUrl("/api/cloud-streaming"),
+  source: await navigator.mediaDevices.getUserMedia({ video: true }),
+  workflow: "my-workflow",
+  video: true,
+  signal: controller.signal,
+  onData(outputs, event) { console.log(event.seq, outputs); },
+  onGap(first, last) { console.warn("Missed results", first, last); },
 });
-try {
-  await followCloudResults(client, {
-    jobId: job.id,
-    signal: AbortSignal.timeout(60_000),
-    onMessage(message) {
-      if (message.type === "result") console.log(message.seq, message.result.outputs);
-      if (message.type === "gap") console.warn("Skipped results", message.fromSeq, message.toSeq);
-    },
-  });
-} finally {
-  await client.cancelCloudVideoJob({ jobId: job.id });
-}
+document.querySelector("video").srcObject = session.remoteStream();
+await session.done;
 ```
 
-For a trained model, replace `workflowUrl` with `modelId`, for example `"hard-hats/3"`. Supply exactly one of `modelId`, `workflowUrl` or `workflowSpecification`. A persistent deployment continues processing after a viewer disconnects. Explicitly cancel it when finished. Retain the job ID so that you can stop it if your application exits unexpectedly.
+Use a muted, autoplaying, inline video element. Omit `video` for predictions only. Camera video goes directly to the relay over WebRTC (WHIP). Processed video returns through a separate WebRTC connection (WHEP). Predictions and video arrive independently.
 
-### Live video and JSON
+Results use WebSocket by default. Set `resultsTransport: "polling"` for HTTPS pages. The browser uses a scoped results token, never the workspace key. Browser WebSockets carry this token in the URL, so avoid logging URLs. Reconnects resume within the same execution. WebSocket callbacks can overlap. A thrown error or rejected callback ends the preview. Aborting stops delivery without waiting for outstanding callbacks.
 
-- `followCloudResults` handles queued jobs, reconnects, replay cursors and successors. Its abort signal disconnects only the feed. Errors from HTTP requests or the message handler propagate to the caller. Handle gaps if your application needs a complete history.
-- The default WebSocket transport sends the short-lived, results-only grant in the query string. Avoid logging request URLs. With a header-capable WebSocket library such as `ws`, pass `connect: (url, token) => new WebSocket(url, { headers: { Authorization: "Bearer " + token } })` to send the token in a header.
-- To handle transport yourself, call `subscribeCloudVideoJobResults({ jobId })` and inspect `ended` and `retryAfterSeconds` before opening `eventsUrl` or using `pollUrl`. See [Live Results](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/live-results).
-- For live video call `watchCloudVideoJob({ jobId, body: {} })` on a running job. Provide the grant to an authorized WHEP player. Renew it as described in [Consume Results](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/consume-results). Treat playback URLs and access tokens as credentials.
-
-### API reference
-
-Each method takes one options object. Pass path identifiers and query parameters at the top level, JSON payloads under `body` and an optional AbortSignal under `signal`. Responses preserve the API JSON shape. The client exports `CloudStreamingSchemas` and `CloudStreamingResponse<"getCloudVideoJob">` for TypeScript. Methods use the [public Cloud Streaming API](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming#http-api).
-
-| Task | Methods |
-| --- | --- |
-| Discover cameras and Workflow inputs | `listCloudVideoSources`, `getCloudWorkflowInterface` |
-| Connect a camera by URL | `getCloudPullCapabilities`, `createCloudPullSource`, `getCloudPullSource`, `updateCloudPullSource` |
-| Temporary sessions and video preview | `createCloudTemporarySource`, `stopCloudTemporarySource`, `previewCloudVideoSource` |
-| Record video | `createCloudSourceRecording`, `listCloudSourceRecordings`, `getCloudSourceRecording`, `cancelCloudSourceRecording` |
-| Manage camera groups | `listCloudStreamGroups`, `createCloudStreamGroup`, `getCloudStreamGroup`, `renameCloudStreamGroup`, `deleteCloudStreamGroup`, `addCloudStreamGroupSources`, `removeCloudStreamGroupSources` |
-| Run and schedule jobs | `createCloudVideoJob`, `createCloudStreamGroupJob`, `listCloudVideoJobs`, `getCloudVideoJob`, `cancelCloudVideoJob`, `setCloudVideoJobSchedule`, `holdCloudPreviewJob` |
-| Get results | `watchCloudVideoJob`, `subscribeCloudVideoJobResults`, `getCloudBatchResults` |
-
-Camera creation by URL, temporary source creation, and single-source and group job creation require an `idempotencyKey`. The client never retries a write automatically. For [multi-camera jobs](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/multi-camera-quickstart), use a group or send `additionalSourceIds` on a deployment. Each camera consumes credits.
-
-HTTP failures throw `CloudStreamingError` with `status`, `operation`, optional `code` and a `retryAfter` header when provided. Check credentials and scopes for 401/403, verify workspace and resource IDs for 404 and respect the retry interval for 429. Response bodies are excluded from error messages to protect credentials.
+Call `await session.cleanup()` or abort the signal to stop. The SDK stops the supplied camera tracks. Await `session.done` to observe runtime or cleanup failures. If cleanup fails, verify the job in the dashboard. Existing connected cameras and other deployments remain in place.
 
 ## Self-hosted WebRTC
 
@@ -123,16 +122,6 @@ try {
     res.status(500).json({ message: err.message ?? 'Unknown error' });
   }
 }
-```
-
-## Maintaining the Cloud Streaming types
-
-From the repository root, set `SPEC` to the local path of `deployment/.gitbook/assets/cloud-streaming.yaml` in the Roboflow docs repository. Regenerate, review contract changes, and update the client and request tests together.
-
-```bash
-npx --yes openapi-typescript@7.10.1 "$SPEC" -o src/cloud-streaming.generated.ts --default-non-nullable false --exclude-deprecated
-npm test
-npm run build
 ```
 
 ## Resources

@@ -636,10 +636,11 @@ export const connectors = {
    * into a {@link WorkflowError}, matching the behavior of {@link withApiKey}.
    * Non-JSON / unstructured error responses are surfaced as a plain `Error`.
    */
-  withProxyUrl(proxyUrl: string, options: { turnConfigUrl?: string } = {}): Connector {
+  withProxyUrl(proxyUrl: string, options: { turnConfigUrl?: string } = {}): Connector & { readonly proxyUrl: string } {
     const { turnConfigUrl } = options;
 
     return {
+      proxyUrl,
       connectWrtc: async (offer: WebRTCOffer, wrtcParams: WebRTCParams): Promise<WebRTCWorkerResponse> => {
         const response = await fetch(proxyUrl, {
           method: "POST",

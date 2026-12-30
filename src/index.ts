@@ -1,7 +1,7 @@
 /**
  * Roboflow Inference Client
  *
- * Manage Cloud Streaming jobs and use WebRTC with your own Inference Server.
+ * Run browser camera previews and use WebRTC with your own Inference Server.
  * Provides WebRTC streaming, HTTP client, and camera utilities.
  */
 
@@ -17,4 +17,5 @@ import * as streams from './streams';
 
 export { webrtc, streams };
 export * from './cloud-streaming';
-export * from './cloud-results';
+export * as cloudStreaming from './cloud-browser';
+export type { CloudResultMessage } from './cloud-results';

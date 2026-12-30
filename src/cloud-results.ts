@@ -1,4 +1,4 @@
-import type { CloudStreamingClient } from "./cloud-streaming";
+import type { ResultGrant } from "./cloud-streaming";
 
 export type CloudResultMessage =
   | { type: "hello"; protocol: 1; jobId: string; executionGeneration: number; nextSeq: number }
@@ -7,6 +7,7 @@ export type CloudResultMessage =
   | { type: "end"; reason: "completed" | "error" | "stopped" | "replaced" };
 
 export interface CloudResultOptions {
+  transport?: "websocket" | "polling";
   jobId: string;
   /** Abort to close the viewer without stopping the processing job. */
   signal: AbortSignal;
@@ -23,8 +24,9 @@ function openSocket(eventsUrl: string, accessToken: string): WebSocket {
   return new WebSocket(url.href);
 }
 
-function wait(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise(resolve => {
+export function wait(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
     const timeout = setTimeout(done, ms);
     function done() {
       clearTimeout(timeout);
@@ -65,7 +67,7 @@ function readFeed(socket: WebSocket, signal: AbortSignal, receive: CloudResultOp
       finish();
     }
 
-    socket.onmessage = event => {
+    socket.onmessage = (event) => {
       try {
         const result = receive(JSON.parse(event.data));
         if (result) {
@@ -92,17 +94,20 @@ function readFeed(socket: WebSocket, signal: AbortSignal, receive: CloudResultOp
  * API errors and errors from onMessage propagate to the caller.
  */
 export async function followCloudResults(
-  client: CloudStreamingClient,
-  { jobId, signal, onMessage, connect = openSocket }: CloudResultOptions,
+  client: {
+    subscribeCloudVideoJobResults(options: { jobId: string; signal: AbortSignal }): Promise<ResultGrant>;
+  },
+  { jobId, signal, onMessage, connect = openSocket, transport = "websocket" }: CloudResultOptions,
 ): Promise<void> {
   let generation: number | undefined;
   let after: number | undefined;
   let delay = 1000;
   while (!signal.aborted) {
-    const grant = await client.subscribeCloudVideoJobResults({ jobId, signal }).catch(error => {
+    const grant = await client.subscribeCloudVideoJobResults({ jobId, signal }).catch((error) => {
       if (!signal.aborted) throw error;
     });
     if (!grant || signal.aborted) return;
+    if (grant.state === "error") throw new Error("Cloud Streaming preview failed");
     if (grant.ended) {
       if (!grant.successorJobId) return;
       jobId = grant.successorJobId;
@@ -114,19 +119,70 @@ export async function followCloudResults(
       await wait(Math.max(1, grant.retryAfterSeconds) * 1000, signal);
       continue;
     }
-    if (!grant.eventsUrl || !grant.accessToken) throw new Error("Incomplete Cloud Streaming grant");
+    const polling = transport === "polling";
+    const endpoint = polling ? grant.pollUrl : grant.eventsUrl;
+    if (!endpoint || !grant.accessToken) throw new Error("Incomplete Cloud Streaming grant");
     let url: URL;
     try {
-      url = new URL(grant.eventsUrl);
+      url = new URL(endpoint);
     } catch {
       throw new Error("Invalid Cloud Streaming feed URL");
     }
-    if (url.protocol !== "wss:") throw new Error("Expected a secure Cloud Streaming feed");
-    if (grant.executionGeneration === undefined || generation !== grant.executionGeneration) after = undefined;
+    if (url.protocol !== (polling ? "https:" : "wss:") || url.username || url.password) {
+      throw new Error("Expected a secure Cloud Streaming feed");
+    }
+    if (generation !== grant.executionGeneration) after = undefined;
     generation = grant.executionGeneration;
+    if (polling) {
+      const refresh = Date.now() + 60000;
+      while (!signal.aborted && Date.now() < refresh) {
+        if (after !== undefined) url.searchParams.set("cursor", String(after + 1));
+        const response = await fetch(url, {
+          signal,
+          redirect: "error",
+          credentials: "omit",
+          headers: { Authorization: "Bearer " + grant.accessToken },
+        });
+        if ([401, 403, 404, 429, 502, 503, 504].includes(response.status)) {
+          await wait(response.status === 429 ? 5000 : 1000, signal);
+          break;
+        }
+        if (!response.ok) throw new Error("Cloud Streaming polling failed");
+        const { cursor, events } = await response.json();
+        if (!Array.isArray(events) || !Number.isSafeInteger(cursor) || cursor < events.length) {
+          throw new Error("Invalid Cloud Streaming results page");
+        }
+        const first = cursor - events.length;
+        if (after !== undefined && first > after + 1) {
+          await onMessage({ type: "gap", fromSeq: after + 1, toSeq: first - 1 });
+        }
+        for (const [index, result] of events.entries()) {
+          if (signal.aborted) return;
+          await onMessage({ type: "result", seq: first + index, result });
+        }
+        after = cursor - 1;
+        await wait(1000, signal);
+      }
+      continue;
+    }
     if (after !== undefined) url.searchParams.set("after", String(after));
     const socket = connect(url.href, grant.accessToken);
-    await readFeed(socket, signal, message => {
+    await readFeed(socket, signal, (message) => {
+      if (message.type === "hello") {
+        if (
+          message.protocol !== 1 ||
+          message.jobId !== jobId ||
+          (generation !== undefined && message.executionGeneration !== generation) ||
+          !Number.isSafeInteger(message.nextSeq) ||
+          message.nextSeq < 0
+        ) {
+          throw new Error("Invalid Cloud Streaming handshake");
+        }
+        after ??= message.nextSeq - 1;
+      }
+      if (message.type === "end" && message.reason === "error")
+        throw new Error("Cloud Streaming preview failed");
+      if (message.type === "gap") after = message.toSeq;
       if (message.type === "result") {
         after = message.seq;
         delay = 1000;

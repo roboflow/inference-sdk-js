@@ -1,7 +1,7 @@
 {
   "name": "@roboflow/inference-sdk",
   "version": "0.4.0",
-  "description": "Roboflow Cloud Streaming client and self-hosted WebRTC inference utilities",
+  "description": "Browser video inference with Roboflow Cloud Streaming, server proxy helpers and self-hosted WebRTC",
   "keywords": [
     "roboflow",
     "computer-vision",
@@ -25,6 +25,7 @@
   },
   "scripts": {
     "dev": "vite",
+    "prepare": "npm run build",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
