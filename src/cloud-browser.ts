@@ -87,7 +87,7 @@ export async function useStream(options: StreamOptions) {
   const peers = new Set<RTCPeerConnection>();
   let sessionToken: string | undefined;
   let completed = false;
-  let opened = false;
+  let allocation: Promise<unknown> | undefined;
   let closing: Promise<void> | undefined;
   let failure: unknown;
   let remote: MediaStream | undefined;
@@ -99,13 +99,14 @@ export async function useStream(options: StreamOptions) {
       sessionToken,
       ...(action === "open" ? { workflow, sourceId } : {}),
     });
+    const durable = action === "open" || action === "start" || action === "close";
     const request = async () => {
       const timeout = AbortSignal.timeout(35000);
       const response = await fetch(connector.proxyUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         redirect: "error",
-        signal: action === "close" ? timeout : bounded(signal, timeout),
+        signal: durable ? timeout : bounded(signal, timeout),
         keepalive: action === "close",
         body,
       });
@@ -116,22 +117,28 @@ export async function useStream(options: StreamOptions) {
     const data = await request().catch(async (error) => {
       // A proxy response may be lost after the allocation commits. Reuse the
       // exact same session and token so another replica can replay it.
-      if (
-        !["open", "start", "close"].includes(action) ||
-        (action !== "close" && signal.aborted) ||
-        error instanceof CloudStreamingError
-      )
-        throw error;
+      if (!durable || error instanceof CloudStreamingError) throw error;
       return request();
     });
     if (typeof data?.sessionToken === "string") sessionToken = data.sessionToken;
     return data;
   }
 
+  function allocate<T>(action: "open" | "start"): Promise<T> {
+    signal.throwIfAborted();
+    const pending = call<T>(action);
+    allocation = pending;
+    return pending;
+  }
+
   function cleanup(): Promise<void> {
     if (!closing) {
       closing = Promise.resolve().then(async () => {
-        if (opened) await call("close");
+        if (!allocation) return;
+        // Stop media immediately, but let the bounded allocation finish or replay.
+        // Only its signed response identifies the resource to close on another replica.
+        await allocation.catch(() => {});
+        await call("close");
       });
       controller.abort();
       for (const peer of peers) peer.close();
@@ -212,8 +219,8 @@ export async function useStream(options: StreamOptions) {
     if (local && track?.readyState !== "live") throw new Error("Expected a live video track");
     track?.addEventListener("ended", () => stop(new Error("Webcam capture ended")), { once: true, signal });
     window.addEventListener("pagehide", () => stop(), { once: true, signal });
-    opened = true;
-    const grant = await call<{ whipUrl?: string }>("open");
+    const grant = await allocate<{ whipUrl?: string }>("open");
+    signal.throwIfAborted();
     if (track) {
       if (!grant.whipUrl) throw new Error("Missing publishing grant");
       const peer = makePeer();
@@ -230,7 +237,8 @@ export async function useStream(options: StreamOptions) {
       }
       await negotiate(peer, grant.whipUrl, signal);
     }
-    const { jobId } = await call<{ jobId: string }>("start");
+    const { jobId } = await allocate<{ jobId: string }>("start");
+    signal.throwIfAborted();
     void renew().catch(stop);
     let markRunning!: () => void;
     const running = new Promise<void>((resolve) => {

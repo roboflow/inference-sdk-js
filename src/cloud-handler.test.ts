@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { CloudStreamingClient } from "./index";
+import { CloudStreamingClient, cloudStreaming, connectors } from "./index";
 
 const sessionSecret = "a".repeat(40);
 const sessionId = crypto.randomUUID();
@@ -187,3 +187,57 @@ it("keeps successor metadata on a grant without switching the preview's cleanup 
   await preview.close();
   expect(send.mock.calls[2][0]).toMatch(/job\/cancel$/);
 });
+
+it.each(["open", "start", "lost start"])(
+  "releases a committed allocation when Stop races %s delivery",
+  async (race) => {
+    const platform = mockPlatform();
+    const first = handler();
+    const second = handler();
+    const controller = new AbortController();
+    const actions: string[] = [];
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url !== "/preview") return platform(url, init);
+      const body = JSON.parse(String(init.body));
+      actions.push(body.action);
+      const replica = actions.length % 2 ? first : second;
+      const result = await replica(body, { ...owner, signal: init.signal ?? undefined });
+      if (!controller.signal.aborted && race.endsWith(body.action)) {
+        // The proxy finished, but the browser hasn't received the signed ticket yet.
+        controller.abort();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        init.signal?.throwIfAborted();
+        if (race === "lost start") throw new TypeError("response lost");
+      }
+      return Response.json(result.body, { status: result.status });
+    });
+    const source =
+      race === "open"
+        ? ({
+            getVideoTracks: () => [Object.assign(new EventTarget(), { readyState: "live" })],
+            getTracks: () => [],
+          } as unknown as MediaStream)
+        : "cam";
+    await expect(
+      cloudStreaming.useStream({
+        source,
+        workflow: "demo",
+        connector: connectors.withProxyUrl("/preview"),
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    const paths = platform.mock.calls.map(([url]) => new URL(url).pathname);
+    if (race === "open") {
+      expect(actions).toEqual(["open", "close"]);
+      expect(paths).toEqual(["/demo/video-sources/v1/temporary", "/demo/video-sources/v1/tmp/stop-session"]);
+    } else {
+      expect(actions).toEqual(
+        race === "lost start" ? ["open", "start", "start", "close"] : ["open", "start", "close"],
+      );
+      expect(paths.filter((path) => path.endsWith("/cancel"))).toEqual(["/demo/video-jobs/v1/job/cancel"]);
+      if (race === "lost start")
+        expect(platform.mock.calls[0][1].headers).toEqual(platform.mock.calls[1][1].headers);
+    }
+  },
+);
