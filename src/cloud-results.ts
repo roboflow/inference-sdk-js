@@ -44,7 +44,9 @@ async function waitForHandler(result: void | Promise<void>, signal: AbortSignal)
     const abort = () => resolve();
     if (signal.aborted) resolve();
     else signal.addEventListener("abort", abort, { once: true });
-    result.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    Promise.resolve(result)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
   });
 }
 
