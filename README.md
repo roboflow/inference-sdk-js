@@ -21,7 +21,11 @@ Initialize a session with the Workflow slug your [server](#server) allows. Pass 
 ```js
 import { cloudStreaming, connectors } from "@roboflow/inference-sdk";
 
+const controller = new AbortController();
+document.querySelector("#stop").onclick = () => controller.abort();
+
 const session = await cloudStreaming.useStream({
+  signal: controller.signal,
   connector: connectors.withProxyUrl("/api/cloud-streaming"),
   source: await navigator.mediaDevices.getUserMedia({ video: true }),
   workflow: "my-workflow",
@@ -30,15 +34,14 @@ const session = await cloudStreaming.useStream({
   onGap(first, last) { console.warn("Missed results", first, last); },
 });
 document.querySelector("video").srcObject = session.remoteStream();
-document.querySelector("#stop").onclick = () => session.cleanup();
 await session.done;
 ```
 
 Use a muted, autoplaying, inline video element. Omit `video` for predictions only. Camera video goes directly to the relay over WebRTC (WHIP). Processed video returns through a separate WebRTC connection (WHEP). Predictions and video arrive independently.
 
-Results use WebSocket by default. Set `resultsTransport: "polling"` for HTTPS pages. The browser uses a scoped results token, never the workspace key. Browser WebSockets carry this token in the URL, so avoid logging URLs. Reconnects resume within the same execution. WebSocket callbacks can overlap. A thrown error or rejected callback ends the preview. Aborting stops delivery without waiting for outstanding callbacks.
+Results use WebSocket by default. Set `resultsTransport: "polling"` for HTTP polling. The browser uses a scoped results token, never the workspace key. Browser WebSockets carry this token in the URL, so avoid logging URLs. Reconnects resume within the same execution. WebSocket callbacks can overlap. A thrown error or rejected callback ends the preview. Aborting stops delivery without waiting for outstanding callbacks.
 
-Call `await session.cleanup()` or pass an AbortSignal to `useStream` and abort it to stop. The SDK stops the supplied camera tracks. Await `session.done` to observe runtime or cleanup failures. If cleanup fails, verify the job in the dashboard. Existing connected cameras and other deployments remain in place.
+Stop works during startup and playback. Aborting during startup rejects `useStream()` with `AbortError`. After startup, you can also call `await session.cleanup()`. The SDK stops the supplied camera tracks. Await `session.done` to observe runtime or cleanup failures. If cleanup fails, verify the job in the dashboard. Existing connected cameras and other deployments remain in place.
 
 ### Server
 
