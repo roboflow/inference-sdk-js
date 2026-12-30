@@ -115,6 +115,7 @@ export async function followCloudResults(
   let generation: number | undefined;
   let after: number | undefined;
   let delay = 1000;
+  let pollFailures = 0;
   while (!signal.aborted) {
     const grant = await client.subscribeCloudVideoJobResults({ jobId, signal }).catch((error) => {
       if (!signal.aborted) throw error;
@@ -150,18 +151,31 @@ export async function followCloudResults(
       const refresh = Date.now() + 60000;
       while (!signal.aborted && Date.now() < refresh) {
         if (after !== undefined) url.searchParams.set("cursor", String(after + 1));
-        const response = await fetch(url, {
-          signal,
-          redirect: "error",
-          credentials: "omit",
-          headers: { Authorization: "Bearer " + grant.accessToken },
-        });
-        if ([401, 403, 404, 429, 502, 503, 504].includes(response.status)) {
-          await wait(response.status === 429 ? 5000 : 1000, signal);
+        let page;
+        try {
+          const response = await fetch(url, {
+            signal,
+            redirect: "error",
+            credentials: "omit",
+            headers: { Authorization: "Bearer " + grant.accessToken },
+          });
+          if ([401, 403, 404, 408, 429].includes(response.status) || response.status >= 500) {
+            if (++pollFailures >= 5) throw new Error("Cloud Streaming polling failed");
+            await wait(response.status === 429 ? 5000 : 1000, signal);
+            break;
+          }
+          if (!response.ok) throw new Error("Cloud Streaming polling failed");
+          page = await response.json();
+        } catch (error) {
+          if (signal.aborted) return;
+          // Fetch rejects transport interruptions with TypeError. Do not
+          // retry malformed JSON or errors from user callbacks.
+          if (!(error instanceof TypeError) || ++pollFailures >= 5) throw error;
+          await wait(1000 * 2 ** (pollFailures - 1), signal);
           break;
         }
-        if (!response.ok) throw new Error("Cloud Streaming polling failed");
-        const { cursor, events } = await response.json();
+        pollFailures = 0;
+        const { cursor, events } = page;
         if (!Array.isArray(events) || !Number.isSafeInteger(cursor) || cursor < events.length) {
           throw new Error("Invalid Cloud Streaming results page");
         }

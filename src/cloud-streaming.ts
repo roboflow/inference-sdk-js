@@ -1,3 +1,5 @@
+import { createHandler, type HandlerOptions, type PreviewState } from "./cloud-handler";
+
 /** Workspace credentials belong only on the customer's backend. */
 export interface CloudStreamingOptions {
   apiKey: string;
@@ -66,12 +68,23 @@ export class CloudStreamingClient {
     this.#base = `${url.origin}/${segment(workspace)}/`;
   }
 
+  /** Stateless adapter for an authenticated backend. Share the secret across replicas. */
+  createPreviewHandler(options: HandlerOptions) {
+    if (options.sessionSecret === this.#apiKey) throw new TypeError("Use a separate preview secret");
+    return createHandler(options, this.#base, (state, key) => this.#preview(state, key));
+  }
+
   /** Keep this handle on the server. Only return the scoped grants to its owner. */
-  createPreview({ workflow, sourceId, videoOutput }: PreviewOptions) {
+  createPreview(options: PreviewOptions) {
+    return this.#preview({ ...options, temporary: options.sourceId === undefined, jobId: undefined });
+  }
+
+  #preview(state: PreviewState, key?: string) {
+    const { workflow, temporary } = state;
+    const videoOutput = state.videoOutput?.trim() || undefined;
+    let { sourceId, jobId } = state;
     if (!workflow?.trim()) throw new TypeError("A Workflow slug is required");
     if (sourceId !== undefined) segment(sourceId);
-    const temporary = sourceId === undefined;
-    let jobId: string | undefined;
     let closed = false;
     let opening: Promise<{ whipUrl?: string }> | undefined;
     let starting: Promise<{ jobId: string }> | undefined;
@@ -79,23 +92,37 @@ export class CloudStreamingClient {
       const headers: Record<string, string> = { Authorization: `Bearer ${this.#apiKey}` };
       if (key) headers["Idempotency-Key"] = key;
       if (body) headers["Content-Type"] = "application/json";
-      // A lost create response can be replayed once with the same idempotency key.
+      const cleanup = operation === "cancel" || operation === "release";
       const send = async () => {
         const response = await fetch(this.#base + path, {
           method: "POST",
           headers,
           body: JSON.stringify(body),
           redirect: "error",
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(cleanup ? 4000 : 15000),
         });
+        if (cleanup && (response.ok || response.status === 404 || response.status === 410)) {
+          return {};
+        }
         if (!response.ok) throw new CloudStreamingError(response.status, operation);
         // Headers may arrive before a disconnect interrupts the allocation body.
         return response.json();
       };
-      return send().catch((error) => {
-        if (!key || error instanceof CloudStreamingError) throw error;
-        return send();
-      });
+      // Replay uncertain allocations with exactly the same body and key.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await send();
+        } catch (error) {
+          if (attempt >= (cleanup ? 2 : key ? 1 : 0)) throw error;
+          if (
+            error instanceof CloudStreamingError &&
+            error.status < 500 &&
+            ![408, 429].includes(error.status)
+          )
+            throw error;
+          await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+        }
+      }
     };
     const jobPath = () => {
       if (!jobId || closed) throw new Error("Preview is not active");
@@ -107,9 +134,9 @@ export class CloudStreamingClient {
         "open",
         "video-sources/v1/temporary",
         { name: "Browser webcam" },
-        crypto.randomUUID(),
+        key ? "webcam:" + key : crypto.randomUUID(),
       );
-      sourceId = grant.sourceId;
+      sourceId = state.sourceId = grant.sourceId;
       return { whipUrl: grant.whipUrl };
     };
     const start = async () => {
@@ -121,19 +148,19 @@ export class CloudStreamingClient {
           purpose: "preview",
           workflowUrl: workflow,
           autoSize: true,
-          imageOutput: videoOutput?.trim() || undefined,
+          imageOutput: videoOutput,
         },
-        crypto.randomUUID(),
+        key ? "preview:" + key : crypto.randomUUID(),
       );
-      jobId = job.id;
+      jobId = state.jobId = job.id;
       return { jobId };
     };
     return {
-      open() {
+      async open() {
         if (closed) throw new Error("Preview is closed");
         return (opening ??= open());
       },
-      start() {
+      async start() {
         if (closed) throw new Error("Preview is closed");
         return (starting ??= start());
       },
@@ -143,6 +170,7 @@ export class CloudStreamingClient {
           grant;
         return {
           jobId: grant.jobId,
+          successorJobId: grant.successorJobId,
           state,
           ended,
           retryAfterSeconds,

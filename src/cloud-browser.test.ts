@@ -179,3 +179,135 @@ it.each(["onData", "onGap"])("finishes on abort even with pending %s in polling"
   rejectLate(new Error("late handler failure"));
   await vi.advanceTimersByTimeAsync(1000);
 });
+
+it.each([404, 502])("preserves an open rejection when cleanup returns %i", async (status) => {
+  vi.stubGlobal("window", new EventTarget());
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    .mockResolvedValueOnce(new Response(null, { status }));
+  vi.stubGlobal("fetch", send);
+  await expect(cloudStreaming.useStream(options)).rejects.toMatchObject({ status: 403 });
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it("completes normally if the job ends before video starts", async () => {
+  const actions = proxy((action) =>
+    action === "results" ? { state: "completed", ended: true } : { jobId: "job" },
+  );
+  const session = await cloudStreaming.useStream({ ...options, video: true });
+  await expect(session.done).resolves.toBeUndefined();
+  expect(session.remoteStream()).toBeUndefined();
+  expect(actions).toEqual(["open", "start", "results", "close"]);
+});
+
+it("carries the latest signed ticket and replays an interrupted start without changing its request", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ sessionToken: "opened" }))
+    .mockRejectedValueOnce(new TypeError("interrupted"))
+    .mockResolvedValueOnce(Response.json({ sessionToken: "started", jobId: "job" }))
+    .mockResolvedValueOnce(Response.json({ state: "completed", ended: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", send);
+  const session = await cloudStreaming.useStream(options);
+  await session.done;
+  const bodies = send.mock.calls.map(([, init]) => JSON.parse(init.body));
+  expect(bodies[1]).toEqual(bodies[2]);
+  expect(bodies.map((b) => b.sessionToken)).toEqual([undefined, "opened", "opened", "started", "started"]);
+});
+
+it("refreshes the grant after a polling interruption and preserves the cursor", async () => {
+  vi.useFakeTimers();
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ events: [{}], cursor: 5 }))
+    .mockRejectedValueOnce(new TypeError("offline"))
+    .mockResolvedValueOnce(Response.json({ events: [{}], cursor: 6 }));
+  vi.stubGlobal("fetch", send);
+  const controller = new AbortController();
+  const seen: number[] = [];
+  const subscribe = vi.fn(async () => grant);
+  const run = followCloudResults(
+    { subscribeCloudVideoJobResults: subscribe },
+    {
+      jobId: "preview",
+      transport: "polling",
+      signal: controller.signal,
+      onMessage(m) {
+        if (m.type === "result") {
+          seen.push(m.seq);
+          if (m.seq === 5) controller.abort();
+        }
+      },
+    },
+  );
+  await vi.runAllTimersAsync();
+  await run;
+  expect(seen).toEqual([4, 5]);
+  expect(subscribe).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls[2][0].searchParams.get("cursor")).toBe("5");
+});
+
+it("stops after five consecutive polling transport failures", async () => {
+  vi.useFakeTimers();
+  const send = vi.fn().mockRejectedValue(new TypeError("offline"));
+  vi.stubGlobal("fetch", send);
+  const run = followCloudResults(
+    { subscribeCloudVideoJobResults: async () => grant },
+    { jobId: "preview", transport: "polling", signal: new AbortController().signal, onMessage: vi.fn() },
+  );
+  const failed = expect(run).rejects.toThrow("offline");
+  await vi.runAllTimersAsync();
+  await failed;
+  expect(send).toHaveBeenCalledTimes(5);
+});
+
+it("resolves when a pending HTTP poll is aborted", async () => {
+  const controller = new AbortController();
+  vi.stubGlobal("fetch", async () => {
+    controller.abort();
+    throw controller.signal.reason;
+  });
+  await expect(
+    followCloudResults(
+      { subscribeCloudVideoJobResults: async () => grant },
+      { jobId: "preview", transport: "polling", signal: controller.signal, onMessage: vi.fn() },
+    ),
+  ).resolves.toBeUndefined();
+});
+
+it("deletes an allocated WHEP resource when applying its answer fails", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal("MediaStream", class {});
+  vi.stubGlobal(
+    "RTCPeerConnection",
+    class {
+      iceGatheringState = "complete";
+      localDescription = { sdp: "offer" };
+      addTransceiver() {}
+      close() {}
+      async createOffer() {}
+      async setLocalDescription() {}
+      async setRemoteDescription() {
+        throw new Error("bad answer");
+      }
+    },
+  );
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    if (String(url).startsWith("https://relay.example")) {
+      calls.push(String(options.method));
+      return new Response("invalid", { headers: { location: "/resource" } });
+    }
+    const { action } = JSON.parse(String(options.body));
+    calls.push(action);
+    if (action === "results") return Response.json({ ...grant, retryAfterSeconds: 1 });
+    return Response.json(
+      action === "watch" ? { whepUrl: "https://relay.example/watch" } : { jobId: "preview" },
+    );
+  });
+  await expect(cloudStreaming.useStream({ ...options, video: true })).rejects.toThrow("bad answer");
+  expect(calls).toEqual(["open", "start", "results", "watch", "POST", "DELETE", "close"]);
+});

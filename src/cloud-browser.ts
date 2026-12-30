@@ -85,23 +85,47 @@ export async function useStream(options: StreamOptions) {
   const controller = new AbortController();
   const { signal } = controller;
   const peers = new Set<RTCPeerConnection>();
+  let sessionToken: string | undefined;
+  let completed = false;
   let opened = false;
   let closing: Promise<void> | undefined;
   let failure: unknown;
   let remote: MediaStream | undefined;
 
   async function call<T>(action: string): Promise<T> {
-    const timeout = AbortSignal.timeout(35000);
-    const response = await fetch(connector.proxyUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      redirect: "error",
-      signal: action === "close" ? timeout : bounded(signal, timeout),
-      keepalive: action === "close",
-      body: JSON.stringify({ action, sessionId, ...(action === "open" ? { workflow, sourceId } : {}) }),
+    const body = JSON.stringify({
+      action,
+      sessionId,
+      sessionToken,
+      ...(action === "open" ? { workflow, sourceId } : {}),
     });
-    if (!response.ok) throw new CloudStreamingError(response.status, action);
-    return response.json();
+    const request = async () => {
+      const timeout = AbortSignal.timeout(35000);
+      const response = await fetch(connector.proxyUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        signal: action === "close" ? timeout : bounded(signal, timeout),
+        keepalive: action === "close",
+        body,
+      });
+      if (action === "close" && [204, 404, 410].includes(response.status)) return {};
+      if (!response.ok) throw new CloudStreamingError(response.status, action);
+      return response.json();
+    };
+    const data = await request().catch(async (error) => {
+      // A proxy response may be lost after the allocation commits. Reuse the
+      // exact same session and token so another replica can replay it.
+      if (
+        !["open", "start", "close"].includes(action) ||
+        (action !== "close" && signal.aborted) ||
+        error instanceof CloudStreamingError
+      )
+        throw error;
+      return request();
+    });
+    if (typeof data?.sessionToken === "string") sessionToken = data.sessionToken;
+    return data;
   }
 
   function cleanup(): Promise<void> {
@@ -140,12 +164,14 @@ export async function useStream(options: StreamOptions) {
       const stream = new MediaStream();
       peer.ontrack = ({ track }) => stream.addTrack(track);
       peer.addTransceiver("video", { direction: "recvonly" });
+      const attemptController = new AbortController();
       try {
         const { whepUrl } = await call<{ whepUrl: string }>("watch");
-        await negotiate(peer, whepUrl, signal);
+        await negotiate(peer, whepUrl, bounded(signal, attemptController.signal));
         remote = stream;
         return;
       } catch (error) {
+        attemptController.abort();
         peers.delete(peer);
         peer.close();
         if (
@@ -220,7 +246,9 @@ export async function useStream(options: StreamOptions) {
           if (video && !remote && !result.ended && result.state !== "running") {
             return { ...result, retryAfterSeconds: result.retryAfterSeconds ?? 1 };
           }
-          return result;
+          // A preview owns exactly one job. Never follow a successor without
+          // explicit authorization from the proxy.
+          return result.ended ? { ...result, successorJobId: undefined } : result;
         },
       },
       {
@@ -235,21 +263,33 @@ export async function useStream(options: StreamOptions) {
       },
     );
     const done = feed
-      .then(() => stop(), stop)
+      .then(() => {
+        completed = !signal.aborted;
+        stop();
+      }, stop)
       .then(async () => {
-        await cleanup();
+        await cleanup().catch((error) => {
+          throw failure ?? error;
+        });
         if (failure) throw failure;
       });
     // The feed may fail during startup, before the caller can observe done.
     void done.catch(() => {});
     if (video) {
       await running;
-      await playback();
+      if (!completed) {
+        try {
+          await playback();
+        } catch (error) {
+          if (!completed) throw error;
+        }
+      }
     }
-    signal.throwIfAborted();
+    if (!completed) signal.throwIfAborted();
     return { jobId, remoteStream: () => remote, cleanup, done };
   } catch (error) {
-    await cleanup();
+    // Cleanup is best-effort on startup failure. Preserve the original error.
+    await cleanup().catch(() => {});
     throw failure ?? error;
   }
 }

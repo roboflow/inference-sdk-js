@@ -12,7 +12,7 @@ npm install @roboflow/inference-sdk
 
 ## Cloud Streaming quickstart
 
-See the [Express and browser sample](https://github.com/roboflow/inferenceSampleApp) for both halves. Use a secure browser context (HTTPS or localhost) and a backend with native fetch, such as Node.js 22. Previews consume credits, can trigger Workflow sinks and last at most one hour.
+See the [Express and browser sample](https://github.com/roboflow/inferenceSampleApp) for both halves. Use a secure browser context (HTTPS or localhost) with WebRTC and `AbortSignal.any()`, and a backend with Web Crypto and native fetch such as Node.js 22. Previews consume credits, can trigger Workflow sinks and last at most one hour.
 
 ### Browser
 
@@ -45,7 +45,9 @@ Stop works during startup and playback. Aborting during startup rejects `useStre
 
 ### Server
 
-Keep the workspace key on your server. Authorize the user, Workflow and camera before creating a preview. The following creates a handle for one authorized session. Omit `sourceId` to let the browser publish a webcam, or pass a connected camera ID. Set `videoOutput` to a visualization output from the Workflow for playback.
+Use `createPreviewHandler()` to route one camera preview per session. Keep the workspace API key and a **separate random secret** on the server. Generate the secret once with `openssl rand -hex 32` and configure the same `SESSION_SECRET` on every replica of this app. Use a different secret for each environment.
+
+The Express example assumes JSON parsing, authentication, and a policy that lets signed-in users run one specific Workflow on their webcam or a configured connected camera. Use your own access checks in `authorize`. Return `null` to deny access. Set `IMAGE_OUTPUT` to a visualization output for playback.
 
 ```js
 import { CloudStreamingClient } from "@roboflow/inference-sdk";
@@ -55,26 +57,35 @@ const cloud = new CloudStreamingClient({
   apiKey: process.env.ROBOFLOW_API_KEY,
 });
 
-const preview = cloud.createPreview({
-  workflow: process.env.WORKFLOW_SLUG,
-  videoOutput: process.env.IMAGE_OUTPUT,
+const handlePreview = cloud.createPreviewHandler({
+  sessionSecret: process.env.SESSION_SECRET,
+  authorize({ workflow, sourceId }, { ownerId }) {
+    if (workflow !== process.env.WORKFLOW_SLUG) return null;
+    if (sourceId && sourceId !== process.env.SOURCE_ID) return null;
+    return { workflow, sourceId, videoOutput: process.env.IMAGE_OUTPUT };
+  },
+});
+
+app.post("/api/cloud-streaming", requireAuth, async (req, res) => {
+  const controller = new AbortController();
+  res.once("close", () => {
+    if (!res.writableFinished) controller.abort();
+  });
+  const { status, headers, body } = await handlePreview(req.body, {
+    ownerId: req.user.id,
+    signal: controller.signal,
+  });
+  if (!res.destroyed) res.set(headers).status(status).json(body);
 });
 ```
 
-For the EU platform set `apiBaseUrl: "https://api.roboflow.eu"` on the client. Use a workspace key eligible for temporary sources. Folder-scoped keys cannot allocate a webcam.
+Use a stable, tenant-scoped owner ID from the authenticated request. Apply origin or CSRF protection and rate limits before the route. Each operation checks ownership and rechecks the application policy, except that the authenticated owner can still close a signed preview after policy changes. For the EU platform set `apiBaseUrl: "https://api.roboflow.eu"`. Folder-scoped keys cannot allocate a webcam.
 
-The browser sends JSON POST requests to your proxy with `sessionId` and `action`. On `open` it also sends the Workflow slug and, for an existing camera, `sourceId`. Store the handle by authenticated user and session. Return the JSON from the corresponding method. Allow only these actions.
+The browser keeps a signed session token in memory. The handler binds it to the app secret, workspace, API origin, owner and session ID. Any replica with the same settings can serve the next request. Tokens are readable. Never log tokens, grants or camera URLs. Active tokens expire after two minutes and refresh on hold, up to one hour from open. An owner can close a stale session until five minutes past that hour. Signed tokens can be replayed within their lifetime. The handler reuses allocation keys for retries. Strict per-user concurrency limits and immediate token revocation require shared application state.
 
-| Action | Server method | Purpose |
-| --- | --- | --- |
-| open | `preview.open()` | Issue one WHIP grant for a temporary webcam or use an existing camera. |
-| start | `preview.start()` | Start one preview and return its job ID. |
-| results | `preview.results()` | Issue a scoped results grant or report job status. |
-| watch | `preview.watch()` | Issue or renew a WHEP playback grant. |
-| hold | `preview.hold()` | Renew a temporary preview lease and signal that the browser is active. |
-| close | `preview.close()` | Cancel this preview and release its temporary source, including pending allocations. |
+Stop explicitly when finished. The handler retries transient cleanup failures and waits for late allocations on disconnect. If a function dies or the browser disappears, platform leases eventually expire and processing can consume credits until stopped. A connected camera with predictions only can expire after about ten minutes because reading results does not renew playback.
 
-Expire abandoned handles and call `close()` on the server even if the browser disappears. Keep grants and session IDs out of logs and caches. See the [proxy implementation](https://github.com/roboflow/inferenceSampleApp/blob/master/preview.js) for routing and cleanup. The sample is loopback-only. Add authentication, per-user authorization and usage limits before exposing a route publicly.
+For custom stateful integrations, `cloud.createPreview({ workflow, sourceId, videoOutput })` returns a server-side handle with `open`, `start`, `results`, `watch`, `hold` and `close` methods. Keep each handle private to its authenticated owner and session. Make close idempotent even if open failed. See the [loopback sample](https://github.com/roboflow/inferenceSampleApp) for the stateless handler.
 
 ## Self-hosted WebRTC
 

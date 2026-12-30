@@ -153,7 +153,8 @@ describe("preview proxy", () => {
     expect(await open).toEqual({ whipUrl: "https://relay/whip" });
     await close;
     expect(send).toHaveBeenLastCalledWith(expect.stringMatching(/tmp\/stop-session$/), expect.anything());
-    expect(() => preview.start()).toThrow("closed");
+    await expect(preview.start()).rejects.toThrow("closed");
+    await expect(preview.open()).rejects.toThrow("closed");
   });
   it("rejects invalid origins and does not leak response bodies", async () => {
     expect(() => new CloudStreamingClient({ ...credentials, apiBaseUrl: "http://invalid" })).toThrow();
