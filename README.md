@@ -14,6 +14,32 @@ npm install @roboflow/inference-sdk
 
 See the [Express and browser sample](https://github.com/roboflow/inferenceSampleApp) for both halves. Use a secure browser context (HTTPS or localhost) and a backend with native fetch, such as Node.js 22. Previews consume credits, can trigger Workflow sinks and last at most one hour.
 
+### Browser
+
+Initialize a session with the Workflow slug your [server](#server) allows. Pass a source ID instead of a MediaStream for a camera already connected to the workspace.
+
+```js
+import { cloudStreaming, connectors } from "@roboflow/inference-sdk";
+
+const session = await cloudStreaming.useStream({
+  connector: connectors.withProxyUrl("/api/cloud-streaming"),
+  source: await navigator.mediaDevices.getUserMedia({ video: true }),
+  workflow: "my-workflow",
+  video: true,
+  onData(outputs, event) { console.log(event.seq, outputs); },
+  onGap(first, last) { console.warn("Missed results", first, last); },
+});
+document.querySelector("video").srcObject = session.remoteStream();
+document.querySelector("#stop").onclick = () => session.cleanup();
+await session.done;
+```
+
+Use a muted, autoplaying, inline video element. Omit `video` for predictions only. Camera video goes directly to the relay over WebRTC (WHIP). Processed video returns through a separate WebRTC connection (WHEP). Predictions and video arrive independently.
+
+Results use WebSocket by default. Set `resultsTransport: "polling"` for HTTPS pages. The browser uses a scoped results token, never the workspace key. Browser WebSockets carry this token in the URL, so avoid logging URLs. Reconnects resume within the same execution. WebSocket callbacks can overlap. A thrown error or rejected callback ends the preview. Aborting stops delivery without waiting for outstanding callbacks.
+
+Call `await session.cleanup()` or pass an AbortSignal to `useStream` and abort it to stop. The SDK stops the supplied camera tracks. Await `session.done` to observe runtime or cleanup failures. If cleanup fails, verify the job in the dashboard. Existing connected cameras and other deployments remain in place.
+
 ### Server
 
 Keep the workspace key on your server. Authorize the user, Workflow and camera before creating a preview. The following creates a handle for one authorized session. Omit `sourceId` to let the browser publish a webcam, or pass a connected camera ID. Set `videoOutput` to a visualization output from the Workflow for playback.
@@ -46,34 +72,6 @@ The browser sends JSON POST requests to your proxy with `sessionId` and `action`
 | close | `preview.close()` | Cancel this preview and release its temporary source, including pending allocations. |
 
 Expire abandoned handles and call `close()` on the server even if the browser disappears. Keep grants and session IDs out of logs and caches. See the [proxy implementation](https://github.com/roboflow/inferenceSampleApp/blob/master/preview.js) for routing and cleanup. The sample is loopback-only. Add authentication, per-user authorization and usage limits before exposing a route publicly.
-
-### Browser
-
-Start from a user gesture. Set `workflow` to the slug your server allows. Pass a source ID instead of a MediaStream for a camera already connected to the workspace.
-
-```js
-import { cloudStreaming, connectors } from "@roboflow/inference-sdk";
-
-const controller = new AbortController();
-document.querySelector("#stop").onclick = () => controller.abort();
-const session = await cloudStreaming.useStream({
-  connector: connectors.withProxyUrl("/api/cloud-streaming"),
-  source: await navigator.mediaDevices.getUserMedia({ video: true }),
-  workflow: "my-workflow",
-  video: true,
-  signal: controller.signal,
-  onData(outputs, event) { console.log(event.seq, outputs); },
-  onGap(first, last) { console.warn("Missed results", first, last); },
-});
-document.querySelector("video").srcObject = session.remoteStream();
-await session.done;
-```
-
-Use a muted, autoplaying, inline video element. Omit `video` for predictions only. Camera video goes directly to the relay over WebRTC (WHIP). Processed video returns through a separate WebRTC connection (WHEP). Predictions and video arrive independently.
-
-Results use WebSocket by default. Set `resultsTransport: "polling"` for HTTPS pages. The browser uses a scoped results token, never the workspace key. Browser WebSockets carry this token in the URL, so avoid logging URLs. Reconnects resume within the same execution. WebSocket callbacks can overlap. A thrown error or rejected callback ends the preview. Aborting stops delivery without waiting for outstanding callbacks.
-
-Call `await session.cleanup()` or abort the signal to stop. The SDK stops the supplied camera tracks. Await `session.done` to observe runtime or cleanup failures. If cleanup fails, verify the job in the dashboard. Existing connected cameras and other deployments remain in place.
 
 ## Self-hosted WebRTC
 
