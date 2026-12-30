@@ -37,6 +37,17 @@ export function wait(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+// Keep observing late callback failures, but never block shutdown on user code.
+async function waitForHandler(result: void | Promise<void>, signal: AbortSignal) {
+  if (!result) return;
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => resolve();
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", abort, { once: true });
+    result.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 function readFeed(socket: WebSocket, signal: AbortSignal, receive: CloudResultOptions["onMessage"]) {
   return new Promise<void>((resolve, reject) => {
     let closed = false;
@@ -152,13 +163,14 @@ export async function followCloudResults(
         if (!Array.isArray(events) || !Number.isSafeInteger(cursor) || cursor < events.length) {
           throw new Error("Invalid Cloud Streaming results page");
         }
+        if (signal.aborted) return;
         const first = cursor - events.length;
         if (after !== undefined && first > after + 1) {
-          await onMessage({ type: "gap", fromSeq: after + 1, toSeq: first - 1 });
+          await waitForHandler(onMessage({ type: "gap", fromSeq: after + 1, toSeq: first - 1 }), signal);
         }
         for (const [index, result] of events.entries()) {
           if (signal.aborted) return;
-          await onMessage({ type: "result", seq: first + index, result });
+          await waitForHandler(onMessage({ type: "result", seq: first + index, result }), signal);
         }
         after = cursor - 1;
         await wait(1000, signal);

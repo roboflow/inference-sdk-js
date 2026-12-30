@@ -142,3 +142,40 @@ describe("browser session", () => {
     expect(urls).toEqual([grant.eventsUrl, grant.eventsUrl + "&after=0"]);
   });
 });
+
+it.each(["onData", "onGap"])("finishes on abort even with pending %s in polling", async (handler) => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  let rejectLate!: (error: Error) => void;
+  const pending = vi.fn(
+    () =>
+      new Promise<void>((_, reject) => {
+        rejectLate = reject;
+      }),
+  );
+  vi.stubGlobal("window", new EventTarget());
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({}))
+    .mockResolvedValueOnce(Response.json({ jobId: "preview" }))
+    .mockResolvedValueOnce(Response.json(grant))
+    .mockResolvedValueOnce(Response.json({ cursor: 1, events: [{ outputs: {} }] }));
+  if (handler === "onGap") {
+    send.mockResolvedValueOnce(Response.json({ cursor: 4, events: [{ outputs: {} }] }));
+  }
+  send.mockResolvedValueOnce(Response.json({}));
+  vi.stubGlobal("fetch", send);
+  const session = await cloudStreaming.useStream({
+    ...options,
+    resultsTransport: "polling",
+    signal: controller.signal,
+    [handler]: pending,
+  });
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(pending).toHaveBeenCalledOnce();
+  controller.abort();
+  await session.done;
+  expect(JSON.parse(send.mock.calls[send.mock.calls.length - 1][1].body).action).toBe("close");
+  rejectLate(new Error("late handler failure"));
+  await vi.advanceTimersByTimeAsync(1000);
+});

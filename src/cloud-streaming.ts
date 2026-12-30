@@ -80,20 +80,22 @@ export class CloudStreamingClient {
       if (key) headers["Idempotency-Key"] = key;
       if (body) headers["Content-Type"] = "application/json";
       // A lost create response can be replayed once with the same idempotency key.
-      const send = () =>
-        fetch(this.#base + path, {
+      const send = async () => {
+        const response = await fetch(this.#base + path, {
           method: "POST",
           headers,
           body: JSON.stringify(body),
           redirect: "error",
           signal: AbortSignal.timeout(15000),
         });
-      const response = await send().catch((error) => {
-        if (!key) throw error;
+        if (!response.ok) throw new CloudStreamingError(response.status, operation);
+        // Headers may arrive before a disconnect interrupts the allocation body.
+        return response.json();
+      };
+      return send().catch((error) => {
+        if (!key || error instanceof CloudStreamingError) throw error;
         return send();
       });
-      if (!response.ok) throw new CloudStreamingError(response.status, operation);
-      return response.json();
     };
     const jobPath = () => {
       if (!jobId || closed) throw new Error("Preview is not active");

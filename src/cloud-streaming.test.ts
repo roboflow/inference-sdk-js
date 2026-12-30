@@ -163,3 +163,34 @@ describe("preview proxy", () => {
     await expect(preview.open()).rejects.not.toThrow("secret");
   });
 });
+
+it.each(["open", "start"])("recovers an interrupted %s response and closes the allocation", async (op) => {
+  const interrupted = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.error(new TypeError("connection lost"));
+      },
+    }),
+    { status: 201 },
+  );
+  const allocation =
+    op === "open" ? { sourceId: "tmp", whipUrl: "https://relay/whip" } : { job: { id: "owned" } };
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(interrupted)
+    .mockResolvedValueOnce(Response.json(allocation))
+    .mockResolvedValueOnce(Response.json({}));
+  vi.stubGlobal("fetch", send);
+  const preview = new CloudStreamingClient(credentials).createPreview({
+    workflow: "demo",
+    sourceId: op === "start" ? "cam" : undefined,
+  });
+  const pending = op === "open" ? preview.open() : preview.start();
+  await Promise.all([pending, preview.close()]);
+  expect(send).toHaveBeenCalledTimes(3);
+  const [[url, init], [retryUrl, retry]] = send.mock.calls;
+  expect(init.headers["Idempotency-Key"]).toBeTruthy();
+  expect(retryUrl).toBe(url);
+  expect(retry.headers).toEqual(init.headers);
+  expect(send.mock.calls[2][0]).toMatch(op === "open" ? /tmp\/stop-session$/ : /owned\/cancel$/);
+});
